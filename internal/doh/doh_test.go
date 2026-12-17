@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"dsk/internal/dnsmsg"
 )
@@ -98,4 +99,57 @@ func TestLive(t *testing.T) {
 		t.Fatalf("got %v %v", addrs, err)
 	}
 	t.Log(addrs)
+}
+
+func TestResolve_SlowServerSkippedQuickly(t *testing.T) {
+	var n atomic.Int32
+	good := dohServer(t, "1.2.3.4", &n)
+	defer good.Close()
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	c := newTestClient(good, slow.URL, good.URL)
+	c.PerServerTimeout = 200 * time.Millisecond
+	start := time.Now()
+	addrs, _, err := c.Resolve(context.Background(), "discord.com", dnsmsg.TypeA)
+	if err != nil || len(addrs) != 1 || time.Since(start) > time.Second {
+		t.Fatalf("got %v %v after %v", addrs, err, time.Since(start))
+	}
+}
+
+func TestResolve_PrefersLastGoodServer(t *testing.T) {
+	var n atomic.Int32
+	good := dohServer(t, "1.2.3.4", &n)
+	defer good.Close()
+	var badHits atomic.Int32
+	bad := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { badHits.Add(1); http.Error(w, "x", 500) }))
+	defer bad.Close()
+	c := newTestClient(good, bad.URL, good.URL)
+	for _, name := range []string{"a.discord.com", "b.discord.com"} {
+		if _, _, err := c.Resolve(context.Background(), name, dnsmsg.TypeA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if badHits.Load() != 1 {
+		t.Fatalf("bad server hit %d times, want 1", badHits.Load())
+	}
+}
+
+func TestResolve_FailureCached(t *testing.T) {
+	var hits atomic.Int32
+	bad := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); http.Error(w, "x", 500) }))
+	defer bad.Close()
+	c := newTestClient(bad, bad.URL)
+	for i := 0; i < 2; i++ {
+		if _, _, err := c.Resolve(context.Background(), "discord.com", dnsmsg.TypeA); err == nil {
+			t.Fatal("expected error")
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
 }

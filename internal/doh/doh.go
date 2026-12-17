@@ -22,6 +22,10 @@ var DefaultServers = []string{"https://1.1.1.1/dns-query", "https://9.9.9.9/dns-
 const (
 	minTTL = 60
 	maxTTL = 3600
+
+	// failTTL: after every server failed for a name, answer "fail" at once
+	// so DNS queries pass through before the client gives up waiting.
+	failTTL = 30 * time.Second
 )
 
 type Resolver interface {
@@ -29,11 +33,14 @@ type Resolver interface {
 }
 
 type Client struct {
-	Servers []string
-	HTTP    *http.Client
+	Servers          []string
+	HTTP             *http.Client
+	PerServerTimeout time.Duration
 
-	mu    sync.Mutex
-	cache map[cacheKey]cacheEntry
+	mu        sync.Mutex
+	cache     map[cacheKey]cacheEntry
+	failUntil map[cacheKey]time.Time
+	preferred int // index of the last server that answered
 }
 
 type cacheKey struct {
@@ -49,13 +56,16 @@ type cacheEntry struct {
 
 func New(servers []string) *Client {
 	return &Client{
-		Servers: servers,
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		cache:   map[cacheKey]cacheEntry{},
+		Servers:          servers,
+		HTTP:             &http.Client{},
+		PerServerTimeout: 2 * time.Second,
+		cache:            map[cacheKey]cacheEntry{},
+		failUntil:        map[cacheKey]time.Time{},
 	}
 }
 
-// Resolve tries each server in order and returns the first successful answer.
+// Resolve tries the last working server first, then the others, each with
+// PerServerTimeout, and returns the first successful answer.
 func (c *Client) Resolve(ctx context.Context, name string, qtype uint16) ([]netip.Addr, uint32, error) {
 	key := cacheKey{strings.ToLower(strings.TrimSuffix(name, ".")), qtype}
 	c.mu.Lock()
@@ -63,21 +73,36 @@ func (c *Client) Resolve(ctx context.Context, name string, qtype uint16) ([]neti
 		c.mu.Unlock()
 		return e.addrs, e.ttl, nil
 	}
+	if until, ok := c.failUntil[key]; ok && time.Now().Before(until) {
+		c.mu.Unlock()
+		return nil, 0, errors.New("doh: recently failed")
+	}
+	first := c.preferred
 	c.mu.Unlock()
 
 	err := errors.New("doh: no servers")
-	for _, srv := range c.Servers {
+	for i := range c.Servers {
+		idx := (first + i) % len(c.Servers)
 		var addrs []netip.Addr
 		var ttl uint32
-		addrs, ttl, err = c.query(ctx, srv, key.name, qtype)
+		qctx, cancel := context.WithTimeout(ctx, c.PerServerTimeout)
+		addrs, ttl, err = c.query(qctx, c.Servers[idx], key.name, qtype)
+		cancel()
 		if err != nil {
 			continue
 		}
 		ttl = min(max(ttl, minTTL), maxTTL)
 		c.mu.Lock()
 		c.cache[key] = cacheEntry{addrs, ttl, time.Now().Add(time.Duration(ttl) * time.Second)}
+		delete(c.failUntil, key)
+		c.preferred = idx
 		c.mu.Unlock()
 		return addrs, ttl, nil
+	}
+	if ctx.Err() == nil { // don't cache failures caused by shutdown
+		c.mu.Lock()
+		c.failUntil[key] = time.Now().Add(failTTL)
+		c.mu.Unlock()
 	}
 	return nil, 0, err
 }

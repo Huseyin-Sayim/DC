@@ -16,6 +16,7 @@ var DLLPath string
 
 const (
 	layerNetwork = 0
+	shutdownRecv = 1
 	shutdownBoth = 3
 
 	// MaxPacketSize is a buffer size large enough for any packet.
@@ -111,6 +112,15 @@ func (h *Handle) Send(pkt []byte, addr Address) error {
 	}
 	r, _, e := procSend.Call(uintptr(h.h), uintptr(unsafe.Pointer(&pkt[0])), uintptr(len(pkt)), 0,
 		uintptr(unsafe.Pointer(&addr)))
+	if r == 0 {
+		return e
+	}
+	return nil
+}
+
+// ShutdownRecv unblocks Recv while Send keeps working.
+func (h *Handle) ShutdownRecv() error {
+	r, _, e := procShutdown.Call(uintptr(h.h), shutdownRecv)
 	if r == 0 {
 		return e
 	}

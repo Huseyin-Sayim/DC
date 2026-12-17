@@ -66,11 +66,16 @@ func (h *Handlers) HandleDNS(ctx context.Context, raw []byte) []desync.Out {
 // HandleTCP desyncs ClientHellos whose SNI is a target.
 func (h *Handlers) HandleTCP(raw []byte) []desync.Out {
 	p, err := packet.Parse(raw)
-	if err != nil || p.Proto != packet.ProtoTCP {
+	if err != nil || p.Proto != packet.ProtoTCP || !tlsparse.IsClientHello(p.Payload) {
 		return pass(raw)
 	}
 	name, _, ok := tlsparse.SNI(p.Payload)
-	if !ok || !h.Targets.Match(name) {
+	switch {
+	case ok && !h.Targets.Match(name):
+		return pass(raw)
+	case !ok && !h.Targets.HasIP(p.Dst):
+		// SNI not in this segment (large Chromium ClientHello): fall back
+		// to the destination IP learned from DNS or the static range.
 		return pass(raw)
 	}
 	h.log().Debug("desync tcp", "sni", name, "dst", p.Dst)

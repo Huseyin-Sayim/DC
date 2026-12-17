@@ -182,3 +182,28 @@ func TestHandleUDP_VoiceFake(t *testing.T) {
 		t.Fatalf("len %d", len(out))
 	}
 }
+
+// helloNoSNI is the first segment of a large ClientHello whose SNI is in
+// a later segment (Chromium/Electron with an ML-KEM key share).
+func helloNoSNI(t *testing.T, dst netip.Addr) []byte {
+	raw, _ := hex.DecodeString(v4TCPHex)
+	p := mustParse(t, raw)
+	p.Dst = dst
+	p.Payload = tlsparse.FakeClientHello("discord.com", 517)[:50]
+	return p.Serialize()
+}
+
+func TestHandleTCP_SNIInLaterSegment_TargetIP(t *testing.T) {
+	s, _ := desync.PresetByName("vodafone")
+	if out := newHandlers(&fakeResolver{}, s).HandleTCP(helloNoSNI(t, cfAddr)); len(out) != 2 {
+		t.Fatalf("len %d, want desync for target IP", len(out))
+	}
+}
+
+func TestHandleTCP_SNIInLaterSegment_OtherIP(t *testing.T) {
+	s, _ := desync.PresetByName("vodafone")
+	raw := helloNoSNI(t, netip.MustParseAddr("142.250.1.1"))
+	if out := newHandlers(&fakeResolver{}, s).HandleTCP(raw); len(out) != 1 || !bytes.Equal(out[0].Data, raw) {
+		t.Fatal("non-target IP modified")
+	}
+}

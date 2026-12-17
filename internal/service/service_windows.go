@@ -51,6 +51,10 @@ func Install(exePath string) error {
 	if err := s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 86400); err != nil {
 		return err
 	}
+	// also restart when the engine stops with an error and reports SERVICE_STOPPED
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return err
+	}
 	return s.Start()
 }
 
@@ -119,7 +123,7 @@ func (h handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<-
 			// engine stopped on its own: report failure so recovery restarts us
 			status <- svc.Status{State: svc.StopPending}
 			if err != nil {
-				return false, 1
+				return true, 1 // service-specific exit code: triggers recovery
 			}
 			return false, 0
 		case c := <-req:

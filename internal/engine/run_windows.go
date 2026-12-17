@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"dsk/internal/desync"
@@ -15,9 +14,26 @@ const (
 	filterUDP = "outbound and !loopback and !impostor and ((udp.DstPort == 443 and udp.PayloadLength >= 1200) or (udp.DstPort >= 50000 and udp.PayloadLength >= 20))"
 )
 
+// packetHandle is the part of *divert.Handle that Run uses.
+type packetHandle interface {
+	Recv(buf []byte) (int, divert.Address, error)
+	Send(pkt []byte, addr divert.Address) error
+	ShutdownRecv() error
+	Close() error
+}
+
+var openHandle = func(filter string) (packetHandle, error) { return divert.Open(filter, 0) }
+
 // Run captures packets until ctx is done. Closing the handles on return
 // removes every filter, so traffic flows normally after Run exits.
+//
+// Shutdown order: cancel in-flight DoH lookups, stop receiving, wait for the
+// receive loops and the async DNS goroutines (their pass-through packets
+// still go out on the open handle), then close the handles.
 func Run(ctx context.Context, h *Handlers) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	type channel struct {
 		filter string
 		handle func(ctx context.Context, raw []byte) []desync.Out
@@ -29,14 +45,14 @@ func Run(ctx context.Context, h *Handlers) error {
 		{filterUDP, func(_ context.Context, raw []byte) []desync.Out { return h.HandleUDP(raw) }, false},
 	}
 
-	var handles []*divert.Handle
+	var handles []packetHandle
 	closeAll := func() {
 		for _, d := range handles {
 			d.Close()
 		}
 	}
 	for _, c := range channels {
-		d, err := divert.Open(c.filter, 0)
+		d, err := openHandle(c.filter)
 		if err != nil {
 			closeAll()
 			return err
@@ -44,13 +60,13 @@ func Run(ctx context.Context, h *Handlers) error {
 		handles = append(handles, d)
 	}
 
-	var wg sync.WaitGroup
+	var loops, async sync.WaitGroup
 	errc := make(chan error, len(channels))
 	for i, c := range channels {
 		d := handles[i]
-		wg.Add(1)
+		loops.Add(1)
 		go func() {
-			defer wg.Done()
+			defer loops.Done()
 			buf := make([]byte, divert.MaxPacketSize)
 			for {
 				n, addr, err := d.Recv(buf)
@@ -62,7 +78,11 @@ func Run(ctx context.Context, h *Handlers) error {
 				}
 				raw := append([]byte(nil), buf[:n]...)
 				if c.async {
-					go h.inject(d, addr, raw, c.handle(ctx, raw))
+					async.Add(1)
+					go func() {
+						defer async.Done()
+						h.inject(d, addr, raw, c.handle(ctx, raw))
+					}()
 				} else {
 					h.inject(d, addr, raw, c.handle(ctx, raw))
 				}
@@ -75,15 +95,17 @@ func Run(ctx context.Context, h *Handlers) error {
 	case <-ctx.Done():
 	case err = <-errc:
 	}
-	closeAll()
-	wg.Wait()
-	if errors.Is(err, context.Canceled) {
-		err = nil
+	cancel()
+	for _, d := range handles {
+		d.ShutdownRecv()
 	}
+	loops.Wait()
+	async.Wait()
+	closeAll()
 	return err
 }
 
-func (h *Handlers) inject(d *divert.Handle, addr divert.Address, raw []byte, outs []desync.Out) {
+func (h *Handlers) inject(d packetHandle, addr divert.Address, raw []byte, outs []desync.Out) {
 	for _, o := range outs {
 		a := addr
 		// A pass-through packet is the captured slice itself: keep the
