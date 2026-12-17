@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -17,6 +19,7 @@ import (
 	"dsk/internal/doh"
 	"dsk/internal/engine"
 	"dsk/internal/probe"
+	"dsk/internal/service"
 	"dsk/internal/targets"
 	"dsk/internal/tune"
 )
@@ -27,9 +30,18 @@ Komutlar:
   test                  Discord/Roblox erişimini test eder (hiçbir ayarı değiştirmez)
   run [-preset ad] [-v] Bypass'ı ön planda çalıştırır (yönetici gerekir)
   tune                  Çalışan hazır ayarı bulur ve config.json'a yazar (yönetici gerekir)
+  install               Program Files'a kopyalar, açılışta başlayan servis kurar (yönetici gerekir)
+  uninstall             Servisi ve kurulu dosyaları kaldırır (yönetici gerekir)
 `
 
 func main() {
+	if service.IsService() {
+		if err := serviceMain(); err != nil {
+			slog.Error("servis durdu", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -42,6 +54,10 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "tune":
 		err = cmdTune()
+	case "install":
+		err = cmdInstall()
+	case "uninstall":
+		err = cmdUninstall()
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -166,5 +182,110 @@ func cmdTune() error {
 		return err
 	}
 	fmt.Printf("seçilen ayar: %s (%s)\n", s.Name, config.Path())
+	return nil
+}
+
+// serviceMain runs the engine under the service manager, logging to
+// %ProgramData%\dsk\dsk.log.
+func serviceMain() error {
+	logPath := filepath.Join(filepath.Dir(config.Path()), "dsk.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err == nil {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			os.Stderr = f
+			slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
+		}
+	}
+	cfg, err := config.Load(config.Path())
+	if err != nil {
+		return err
+	}
+	s, err := cfg.Strategy()
+	if err != nil {
+		return err
+	}
+	return service.RunService(func(ctx context.Context) error {
+		flushDNSCache()
+		slog.Info("servis başladı", "ayar", s.Name)
+		return engine.Run(ctx, newHandlers(cfg, s, false))
+	})
+}
+
+func installDir() string {
+	dir := os.Getenv("ProgramFiles")
+	if dir == "" {
+		dir = `C:\Program Files`
+	}
+	return filepath.Join(dir, "dsk")
+}
+
+var installFiles = []string{"dsk.exe", "WinDivert.dll", "WinDivert64.sys"}
+
+func cmdInstall() error {
+	if err := requireAdmin(); err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// stop the old service first so its files are not locked
+	if err := service.Uninstall(); err != nil {
+		return err
+	}
+	srcDir, dst := filepath.Dir(exe), installDir()
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	if !strings.EqualFold(srcDir, dst) {
+		for _, name := range installFiles {
+			src := filepath.Join(srcDir, name)
+			if name == "dsk.exe" {
+				src = exe
+			}
+			if err := copyFile(src, filepath.Join(dst, name)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := service.Install(filepath.Join(dst, "dsk.exe")); err != nil {
+		return err
+	}
+	fmt.Printf("servis kuruldu ve başlatıldı: %s (%s)\n", service.Name, dst)
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o755)
+}
+
+func cmdUninstall() error {
+	if err := requireAdmin(); err != nil {
+		return err
+	}
+	if err := service.Uninstall(); err != nil {
+		return err
+	}
+	_ = os.RemoveAll(filepath.Dir(config.Path()))
+	dir := installDir()
+	exe, _ := os.Executable()
+	running := strings.EqualFold(filepath.Dir(exe), dir)
+	for _, name := range installFiles {
+		if running && name == "dsk.exe" {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "silinemedi: %s (%v)\n", name, err)
+		}
+	}
+	if running {
+		fmt.Printf("servis kaldırıldı. Çalışan dsk.exe silinemez: %s dizinini elle silin.\n", dir)
+		return nil
+	}
+	_ = os.Remove(dir)
+	fmt.Println("servis ve dosyalar kaldırıldı")
 	return nil
 }
