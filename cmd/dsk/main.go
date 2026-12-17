@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -17,6 +18,7 @@ import (
 	"dsk/internal/engine"
 	"dsk/internal/probe"
 	"dsk/internal/targets"
+	"dsk/internal/tune"
 )
 
 const usage = `Kullanım: dsk <komut> [seçenekler]
@@ -24,6 +26,7 @@ const usage = `Kullanım: dsk <komut> [seçenekler]
 Komutlar:
   test                  Discord/Roblox erişimini test eder (hiçbir ayarı değiştirmez)
   run [-preset ad] [-v] Bypass'ı ön planda çalıştırır (yönetici gerekir)
+  tune                  Çalışan hazır ayarı bulur ve config.json'a yazar (yönetici gerekir)
 `
 
 func main() {
@@ -37,6 +40,8 @@ func main() {
 		err = cmdTest()
 	case "run":
 		err = cmdRun(os.Args[2:])
+	case "tune":
+		err = cmdTune()
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -107,4 +112,59 @@ func cmdRun(args []string) error {
 	defer stop()
 	fmt.Printf("dsk çalışıyor (ayar: %s). Durdurmak için Ctrl+C.\n", s.Name)
 	return engine.Run(ctx, newHandlers(cfg, s, *verbose))
+}
+
+// flushDNSCache drops poisoned answers Windows cached before dsk started.
+func flushDNSCache() {
+	windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache").Call()
+}
+
+func cmdTune() error {
+	if err := requireAdmin(); err != nil {
+		return err
+	}
+	cfg, err := config.Load(config.Path())
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	run := func(ctx context.Context, s desync.Strategy) (func(), error) {
+		s.VoiceFake = cfg.VoiceFake
+		fmt.Printf("deneniyor: %s ... ", s.Name)
+		runCtx, cancel := context.WithCancel(ctx)
+		errc := make(chan error, 1)
+		go func() { errc <- engine.Run(runCtx, newHandlers(cfg, s, false)) }()
+		select {
+		case err := <-errc: // filters could not be installed
+			cancel()
+			fmt.Println("başlatılamadı")
+			return nil, err
+		case <-time.After(300 * time.Millisecond):
+		}
+		flushDNSCache()
+		return func() { cancel(); <-errc }, nil
+	}
+	check := func(ctx context.Context) bool {
+		for _, r := range probe.CheckAll(ctx, doh.New(cfg.DoHServers)) {
+			if r.TLS != probe.TLSOk {
+				fmt.Printf("olmadı (%s: %s)\n", r.Host, r.TLS)
+				return false
+			}
+		}
+		fmt.Println("çalışıyor")
+		return true
+	}
+
+	s, ok := tune.Find(ctx, desync.Presets, run, check)
+	if !ok {
+		return fmt.Errorf("çalışan hazır ayar bulunamadı")
+	}
+	cfg.Preset, cfg.Custom = s.Name, nil
+	if err := config.Save(config.Path(), cfg); err != nil {
+		return err
+	}
+	fmt.Printf("seçilen ayar: %s (%s)\n", s.Name, config.Path())
+	return nil
 }
